@@ -1,4 +1,4 @@
-# yours Purely 
+# yours Purely
 
 **Making healthier food choices, one product at a time.**
 
@@ -10,11 +10,167 @@ By transforming complex food labels and ingredient lists into easy-to-understand
 
 **The goal is simple: Know what you eat. Understand what you buy. Eat better.**
 
-## API development
+This repository contains the FastAPI backend, a background worker and the PostgreSQL setup. See the [design spec](docs/spec.md) and [API examples](docs/api.md).
 
-The [design spec](docs/spec.md) describes the full POC. The API authenticates submissions, matches products and returns cached results or queues shared work in PostgreSQL. Run the Phase 5 worker separately to process queued requests. Only the worker needs model credentials.
+## Set up a new development machine
 
-Use Python 3.12 and a dedicated PostgreSQL development database.
+Follow these steps once for a fresh local database. If you already have a working installation, jump to [starting the services](#6-start-the-api-and-worker) or [upgrading an existing database](#database-upgrades-and-deployment).
+
+The commands use Bash or Zsh on macOS or Linux. On Windows, run them inside WSL with Linux Python and PostgreSQL. The worker uses Unix signal handlers.
+
+### 1. Install the prerequisites
+
+- Git and access to the repository.
+- Python 3.12 and `venv`, or `uv` to manage Python and the virtual environment.
+- PostgreSQL 16 or later with the `psql` client, UTF-8 encoding and the `pg_trgm` extension available. Start the server before continuing.
+- For live analysis, an API key and model access for Gemini or OpenAI. You can run the API and automated tests without a provider key.
+
+**macOS with Postgres.app** — Install and open Postgres.app, initialize a local server if needed and start it. If you use Homebrew, `brew install git uv` installs the other tools. Add the PostgreSQL tools to the current shell if `psql` is missing. Repeat this in new terminals or add the line to `~/.zshrc`.
+
+```sh
+export PATH="/Applications/Postgres.app/Contents/Versions/latest/bin:$PATH"
+```
+
+**Ubuntu 24.04 or Ubuntu 24.04 on WSL** — For a new local installation, install the packages and start PostgreSQL. Create a PostgreSQL login matching your Linux username if it doesn't already exist. Run the last command from your regular user account.
+
+```sh
+sudo apt update
+sudo apt install git python3.12 python3.12-venv postgresql postgresql-contrib
+sudo service postgresql start
+sudo -u postgres createuser --createdb "$USER"
+```
+
+**Check the connection** — These commands assume a local PostgreSQL login with permission to create a database. For password authentication, set `PGHOST`, `PGPORT` and `PGUSER` in your shell first, for example `export PGHOST=127.0.0.1 PGPORT=5432 PGUSER=purely_dev`. Use an existing role and enter the password when prompted.
+
+```sh
+git --version
+psql --version
+psql -X -d postgres -c 'SELECT current_user, current_database(), version();'
+```
+
+### 2. Clone the application branch
+
+```sh
+git clone --branch feature/dev_nicole https://github.com/falcaonicole/Purely.git
+cd Purely
+```
+
+Run all remaining commands from this repository root, where `app/`, `sql/`, `resources/` and `requirements-dev.txt` are located. If you already cloned the default branch, use `git fetch origin` and `git switch feature/dev_nicole` inside the checkout.
+
+### 3. Install Python dependencies
+
+Choose one method. The development requirements include [the runtime dependencies](requirements.txt) and test tools.
+
+**Using uv**
+
+```sh
+uv venv --python 3.12
+uv pip install -r requirements-dev.txt
+```
+
+**Using Python 3.12 and pip**
+
+```sh
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r requirements-dev.txt
+```
+
+Check that `.venv/bin/python --version` reports Python 3.12. The commands below use the virtual environment directly, so activation is optional.
+
+### 4. Configure the local environment
+
+```sh
+cp -n .env.example .env.dev
+chmod 600 .env.dev
+```
+
+Open `.env.dev` in your editor. For the local socket login used above, set the database URL as follows.
+
+```dotenv
+PURELY_DATABASE_URL=postgresql:///YoursPurely
+```
+
+For a password login, use `postgresql://purely_dev:PASSWORD@127.0.0.1:5432/YoursPurely` instead. Replace the sample user and password, URL-encode special characters in credentials and match the host and port used by `psql`. Keep the capital **Y** and **P** in `YoursPurely`.
+
+For Gemini, keep the model settings from [.env.example](.env.example) if your account has access to that model, then put your [Google AI Studio key](https://aistudio.google.com/apikey) in `GOOGLE_API_KEY`. For OpenAI, set `PURELY_LLM_PROVIDER=openai`, set `PURELY_LLM_MODEL` to an accessible model that supports structured output and fill in `OPENAI_API_KEY`. Only the worker needs provider credentials.
+
+Keep real credentials in the ignored `.env.dev` file or process environment. Leave `PURELY_JWT_SECRET` blank for local installation tokens. Both processes must connect to the same database. See [environment profiles](#configure-an-environment) for staging and production.
+
+### 5. Create and populate the database
+
+#### Manual database setup
+
+Run each command once, in order. Stop if a command fails. If you already have a database named `YoursPurely`, check whether it is empty before proceeding. Skip script 01 for an existing empty database. For populated installations, follow the [upgrade instructions](#database-upgrades-and-deployment).
+
+```sh
+psql -X -v ON_ERROR_STOP=1 -d postgres -f sql/01_create_database.sql
+psql -X -v ON_ERROR_STOP=1 -d YoursPurely -f sql/02_create_tables.sql
+```
+
+Script **01** creates the database. Script **02** creates the [schema](docs/schema.md) in `public`, including `pg_trgm`, nine tables, indexes, three helper functions and the `product_label_items` view. The local setup uses the owner account. Script **03** is optional for [separate runtime roles](#database-upgrades-and-deployment). **Skip 04–06 on a fresh manual installation.** Alembic uses those scripts for upgrades.
+
+#### Load the INS registry
+
+Run [script 07](sql/07_load_ins_registry.sql) through `psql` from the repository root. Its `\copy` command reads [resources/ins_registry.csv](resources/ins_registry.csv) relative to your terminal's current directory.
+
+```sh
+psql -X -v ON_ERROR_STOP=1 -d YoursPurely -f sql/07_load_ins_registry.sql
+```
+
+Verify the installation.
+
+```sh
+psql -X -d YoursPurely -c "SELECT count(*) FROM pg_tables WHERE schemaname = 'public';"
+psql -X -d YoursPurely -c "SELECT registry_version, count(*) FROM public.ins_registry GROUP BY registry_version;"
+```
+
+Expect **9 tables** and **674 codes** for `CXG 36-1989-2025`. New entries start with a null `ing_id`. Rerunning 07 updates changed names, classes and versions while preserving existing ingredient links.
+
+### 6. Start the API and worker
+
+Start PostgreSQL first. Use two terminals in the repository root. On later runs, start here and reuse the existing environment and database.
+
+**Terminal 1 — FastAPI**
+
+```sh
+ENVIRONMENT=dev .venv/bin/uvicorn app.main:app --reload
+```
+
+Open [Swagger UI](http://127.0.0.1:8000/docs) or [the OpenAPI schema](http://127.0.0.1:8000/openapi.json). The application entry point is `app/main.py`.
+
+**Terminal 2 — Background worker**
+
+```sh
+ENVIRONMENT=dev .venv/bin/python -m app.worker.main
+```
+
+The worker can be quiet while waiting for jobs. Without a worker, new analyses stay queued. Press Ctrl+C in each terminal to stop the services. Restart both processes after editing `.env.dev`.
+
+### 7. Verify a request
+
+In [Swagger UI](http://127.0.0.1:8000/docs), expand each endpoint and select **Try it out** and **Execute**. A new analysis can incur provider charges. For a check without a model call, stop after registration or run the [automated tests](#integration-tests).
+
+1. Run `POST /v1/clients`. Expect HTTP `201`. Copy the returned `token` value without the quotes.
+2. Select **Authorize** and paste the token into **InstallationToken**. Swagger adds the `Bearer` prefix.
+3. Run `POST /v1/analyse` with the example below. A fresh request normally returns HTTP `202` with `jobId` and `requestId`. A cached result can return HTTP `200` immediately.
+4. For a `202`, run `GET /v1/analyse/{jobId}` with both IDs and the same token. Repeat every few seconds until HTTP `200`. Check the result's `status` for `complete`, `partial` or `failed`.
+
+```json
+{"productName": "Sample Cereal", "Ingredients": "Oats, Salt"}
+```
+
+### Troubleshooting setup
+
+| Symptom | What to check |
+| --- | --- |
+| The checkout lacks `app/` or `sql/` | Run `git branch --show-current` and check out `feature/dev_nicole`. |
+| `psql` cannot connect | Check that the server is running and that the host, port and role match the connection check in step 1. |
+| `pg_trgm` is unavailable | Install the PostgreSQL contrib package for your server version, then retry 02 after the failed transaction rolls back. |
+| CSV file missing or `\copy` rejected | Run 07 with `psql` from the directory containing `resources/`. |
+| API reports a missing database URL | Check `.env.dev`, the selected `ENVIRONMENT` and any exported `PURELY_DATABASE_URL`. |
+| A job remains queued or fails | Check terminal 2, the database URL, model access and provider key. See [worker diagnostics](#worker-behavior-and-diagnostics). |
+
+## Configuration and operations
 
 ### Configure an environment
 
@@ -35,20 +191,9 @@ Process variables override the selected file. Explicit constructor values take p
 
 Import `from app.config.settings import settings` to reuse the process instance. `settings.worker` and `settings.llm` validate their respective settings on first access at worker startup. FastAPI exposes the same configuration through `app.state.settings`. Restart the affected processes after configuration changes.
 
-### Manual database setup
+### Database upgrades and deployment
 
-For a fresh installation, run **01 and 02** from the repository root as a database owner with permission to create databases. Use PostgreSQL 16+ with UTF-8 encoding and the `pg_trgm` extension available.
-
-```sh
-psql -X -v ON_ERROR_STOP=1 -d postgres -f sql/01_create_database.sql
-psql -X -v ON_ERROR_STOP=1 -d YoursPurely -f sql/02_create_tables.sql
-```
-
-The first command creates the case-sensitive database `YoursPurely`. The second creates the [application schema](docs/schema.md) in `public`, including `pg_trgm`, nine empty tables, indexes, `yp_clean_list`, `yp_ingredient_key`, `yp_product_name` and the diagnostic view `product_label_items`.
-
-After setup, use **03** for separate API and worker roles and **07** to [load the INS registry](#load-the-ins-registry). Skip **04–06** on a fresh manual installation. Those scripts upgrade earlier versions of `YoursPurely` and are also used by Alembic.
-
-**Alembic option** · After database creation, set `PURELY_DATABASE_URL` and use `.venv/bin/alembic upgrade head` in place of the second command. Alembic adds its revision table. To track a verified fresh manual installation, use `.venv/bin/alembic stamp 0004_unique_ingredient_ids`. Revision 0001 uses the [frozen original baseline](migrations/0001_baseline.sql).
+**Alembic option** · After database creation, set `PURELY_DATABASE_URL` and use `.venv/bin/alembic upgrade head` instead of script 02. Then [load the registry](#load-the-ins-registry). Alembic adds its revision table. To track a verified fresh manual installation, use `.venv/bin/alembic stamp 0004_unique_ingredient_ids`. Revision 0001 uses the [frozen original baseline](migrations/0001_baseline.sql).
 
 **Existing nine-table installations** · Back up the database and stop the API, workers and imports during the upgrade. For an Alembic-managed baseline run `.venv/bin/alembic upgrade head`. For manual installations apply only the outstanding scripts, in order. Run [04](sql/04_ingredient_resolution.sql) if the old `ingredients_alias` table still exists, then [05](sql/05_unique_product_names.sql) for product uniqueness. Apply [06](sql/06_unique_ingredient_ids.sql) to remove repeated ingredient IDs and keep the corresponding first label positions in existing requests. Reapply the runtime grants below before restarting. Fresh installations already include these changes.
 
@@ -70,37 +215,11 @@ The API and worker use [Python formatting](app/domain/text.py) when writing `pro
 psql -X -v ON_ERROR_STOP=1 -d YoursPurely -v api_role=yp_api -v worker_role=yp_worker -f sql/03_runtime_grants.sql
 ```
 
-### Load the INS registry
-
-After schema setup, run the [loader](sql/07_load_ins_registry.sql) from the repository root as a trusted importer. It uses `psql` to read [resources/ins_registry.csv](resources/ins_registry.csv) on the client.
-
-```sh
-psql -X -d YoursPurely -f sql/07_load_ins_registry.sql
-```
-
-The loader checks for 674 distinct codes and sets `registry_version` to `CXG 36-1989-2025`. New entries start with a null `ing_id`. Reruns update changed names, classes and versions while preserving existing ingredient links.
+### Worker behavior and diagnostics
 
 The API and worker can fill a missing link. An unknown code gets a provisional ingredient and code alias. A successful model identification sets its standard name to `Additive Name (code)` without adding a registry entry. Unidentified codes stay eligible for retry.
 
-### Run the API
-
-```sh
-uv venv --python 3.12
-uv pip install -r requirements-dev.txt
-ENVIRONMENT=dev .venv/bin/uvicorn app.main:app --reload
-```
-
-Run `.venv/bin/python -m pytest` for unit and contract tests. For database coverage see [integration tests](#integration-tests).
-
-The [contract tests](tests/test_contract.py) check the design examples and OpenAPI responses. The running API publishes the routes at `/docs`.
-
-### Run the Phase 5 worker
-
-Use the [current schema](#manual-database-setup) and the [same environment](#configure-an-environment) as FastAPI. Use the same database for both processes. The worker records `PURELY_PROMPT_VERSION` with the model name. Choose a model with enough output capacity for 60 structured results. Start it in a second terminal.
-
-```sh
-ENVIRONMENT=dev .venv/bin/python -m app.worker.main
-```
+The worker records `PURELY_PROMPT_VERSION` with the model name. Choose a model with enough output capacity for 60 structured results.
 
 **One model call per job by default.** The worker sends one entry per distinct ingredient ID needing analysis, in label order. An active ingredient is cached exactly when `is_ing_analysed` is true and its analysis row exists. Changing the prompt version or age alone does not schedule work. To request a refresh, clear the flag before resubmission. A full cache hit makes zero calls. When another job owns a needed ingredient, the worker waits in the queue and rechecks the cache before sending anything. The worker holds no database connection during inference.
 
@@ -149,12 +268,25 @@ One request owns the job. The worker records its dispatch budget and lease on th
 
 ### Integration tests
 
-Use Testcontainers or a dedicated test database with `pg_trgm` in `public` and permission to create schemas. Tests create a private schema for each case and remove it afterward. They use fake providers and simulated HTTP transports.
+Run `.venv/bin/python -m pytest -q` for a local check. Tests that require PostgreSQL skip unless you enable one of the options below. Tests use fake providers and simulated HTTP transports, so you can leave the API and worker stopped.
+
+**Local PostgreSQL** — Create a separate test database once with the same login used for setup. The test role needs permission to create schemas. Each test creates its own schema and removes it afterward.
 
 ```sh
-PURELY_TESTCONTAINERS=1 .venv/bin/python -m pytest
-# Or
-PURELY_TEST_DATABASE_URL=postgresql:///yours_purely_test .venv/bin/python -m pytest
+createdb yours_purely_test
+psql -X -v ON_ERROR_STOP=1 -d yours_purely_test -c 'CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;'
+```
+
+Run the full suite with the test database URL. For password authentication, use the same URL format as in step 4 with `yours_purely_test` as the database name.
+
+```sh
+PURELY_TEST_DATABASE_URL=postgresql:///yours_purely_test .venv/bin/python -m pytest -q
+```
+
+**Testcontainers** — With Docker running, use a disposable PostgreSQL container instead.
+
+```sh
+PURELY_TESTCONTAINERS=1 .venv/bin/python -m pytest -q
 ```
 
 ### Switching LangChain providers
